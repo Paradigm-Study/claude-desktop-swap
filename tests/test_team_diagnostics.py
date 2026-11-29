@@ -115,6 +115,19 @@ class TransportDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result, value)
         self.assertEqual(output.getvalue(), "")
 
+    def test_timeout_before_headers_and_during_body_are_distinguished(self):
+        headers = self.failure(self.transport(error=TimeoutError(SECRET)))
+        self.assertEqual(headers.request_phase, "response-headers")
+        transport = self.transport()
+        stream = Mock()
+        stream.__enter__ = Mock(return_value=stream)
+        stream.__exit__ = Mock(return_value=False)
+        stream.read.side_effect = TimeoutError(SECRET)
+        transport.opener.open.return_value = stream
+        body = self.failure(transport)
+        self.assertEqual(body.request_phase, "response-body")
+        self.assertEqual(body.category, "timeout")
+
     def test_unknown_endpoint_is_not_requested_or_echoed(self):
         transport = self.transport()
         with self.assertRaises(client.ClientError) as raised:
@@ -129,11 +142,12 @@ class TransportDiagnosticsTests(unittest.TestCase):
         self.assertIsInstance(error, client.ClientError)
         self.assertEqual(client.RequestError().category, "transport-error")
         error = client.RequestError(SECRET, category=SECRET, endpoint=SECRET,
-                                    coordinator_code=SECRET, duration_ms=SECRET)
+                                    coordinator_code=SECRET, duration_ms=SECRET, request_phase=SECRET)
         self.assertIsNone(error.status)
         self.assertIsNone(error.endpoint)
         self.assertIsNone(error.coordinator_code)
         self.assertIsNone(error.duration_ms)
+        self.assertIsNone(error.request_phase)
         self.assertNotIn(SECRET, str(error))
         self.assertNotIn(SECRET, json.dumps(error.__dict__))
         for duration in (float("nan"), float("inf"), -1, True):
@@ -207,6 +221,23 @@ class DaemonDiagnosticsTests(unittest.TestCase):
 
 
 class MenuDiagnosticsTests(unittest.TestCase):
+    def test_bridge_preserves_bounded_timeout_diagnostics_without_request_data(self):
+        error = client.RequestError(503, category="http-error", endpoint="/v1/accounts/list",
+                                    coordinator_code="share-directory-unavailable",
+                                    duration_ms=5025.3, request_phase="response-headers")
+        output = io.StringIO()
+        with patch.object(menu_bridge.sys, "platform", "darwin"), \
+                patch.object(menu_bridge, "dispatch", side_effect=error):
+            result = menu_bridge.main(input_stream=io.StringIO('{"action":"list"}'),
+                                      output_stream=output, factory=Mock())
+        self.assertEqual(result, 1)
+        reply = json.loads(output.getvalue())
+        self.assertEqual(reply["error_diagnostic"], {
+            "duration_ms": 5025, "http_status": 503,
+            "coordinator_code": "share-directory-unavailable", "request_phase": "response-headers",
+        })
+        self.assertNotIn("endpoint", reply["error_diagnostic"])
+
     def test_bridge_serializes_only_allowlisted_request_error_kind(self):
         for category, expected in (("dns", "dns"), (SECRET, "transport-error")):
             with self.subTest(category=expected):

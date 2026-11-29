@@ -103,6 +103,7 @@ def main(argv=None):
     invite.add_argument("--ttl", type=int, default=86400)
     commands.add_parser("accounts")
     commands.add_parser("devices")
+    commands.add_parser("maintenance")
     revoke = commands.add_parser("revoke")
     revoke.add_argument("device_id")
     add = commands.add_parser("import-account")
@@ -119,6 +120,8 @@ def main(argv=None):
             result = admin.invite(args.out.expanduser().absolute(), args.ttl)
         elif args.command in ("accounts", "devices"):
             result = admin.post(f"/admin/{args.command}/list", {})
+        elif args.command == "maintenance":
+            result = admin.post("/admin/maintenance/status", {})
         elif args.command == "revoke":
             result = admin.post("/admin/devices/revoke", {"device_id": args.device_id})
         else:

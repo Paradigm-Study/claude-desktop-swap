@@ -7,6 +7,13 @@ The menu displays the coordinator's latest reported usage, not a live billing
 counter. It refreshes the catalog approximately once a minute; **Refresh Pool
 and Status** requests an earlier refresh.
 
+With a18, the refresh timer continues while the menu or an account submenu is
+open, and waking the Mac requests an immediate refresh. The coordinator updates
+usage on its own durable schedule; opening the menu reads the last committed
+observations without waiting for provider requests. A disconnected Mac can still
+show old readings until it reconnects. The five-minute freshness limit remains
+unchanged, and a failed request never turns an old reading into a fresh one.
+
 With a17, each account's submenu also shows when its **5-hour, overall weekly,
 and model-specific limits reset**, whenever Claude reports those timestamps.
 Each quota has a countdown and an absolute date/time in this Mac's local time
@@ -146,6 +153,12 @@ The menu keeps its latest 64 loading events in the private
 recovery, and failures are recorded as timestamps and fixed categories. Neither
 diagnostic stream records authorization codes, tokens, headers, request bodies,
 provider responses, account addresses, or conversation content.
+
+In a18, menu request failures also retain bounded duration, HTTP status, known
+coordinator error code, and request phase when available. `response-headers`
+includes DNS, connection, TLS and the wait for headers; `response-body` means
+headers arrived and reading or validating the body failed. These fields do not
+claim to identify which individual network hop timed out.
 
 These records distinguish a failed catalog request from stale quota or a stopped
 background service. A successful catalog load alone does not establish that an

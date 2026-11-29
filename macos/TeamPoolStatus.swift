@@ -139,6 +139,7 @@ private func readStatus(statePath: URL = stateURL, runningOverride: Bool? = nil)
 private struct BridgeFailure: Error {
     let message: String
     var diagnostic: MenuDiagnosticKind = .helperRequestFailed
+    var requestDiagnostic: MenuRequestDiagnostic?
 }
 
 // Only these fixed categories are persisted. Helper messages, response bodies,
@@ -174,12 +175,58 @@ private func helperDiagnosticKind(_ value: Any?) -> MenuDiagnosticKind {
     return MenuDiagnosticKind(rawValue: value) ?? .helperRequestFailed
 }
 
+private struct MenuRequestDiagnostic: Codable {
+    let duration_ms: Int?
+    let http_status: Int?
+    let coordinator_code: String?
+    let request_phase: String?
+
+    private static let codes: Set<String> = ["share-directory-unavailable", "no-eligible-account",
+        "share-membership-required", "share-not-configured", "internal-error"]
+    private static let phases: Set<String> = ["response-headers", "response-body"]
+
+    private static func integer(_ raw: Any?, in bounds: ClosedRange<Int>) -> Int? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, number.doubleValue.rounded() == number.doubleValue,
+              number.doubleValue >= Double(bounds.lowerBound),
+              number.doubleValue <= Double(bounds.upperBound) else { return nil }
+        return number.intValue
+    }
+
+    init?(_ raw: Any?) {
+        guard let value = raw as? [String: Any] else { return nil }
+        duration_ms = Self.integer(value["duration_ms"], in: 0...86_400_000)
+        http_status = Self.integer(value["http_status"], in: 100...599)
+        coordinator_code = (value["coordinator_code"] as? String).flatMap { Self.codes.contains($0) ? $0 : nil }
+        request_phase = (value["request_phase"] as? String).flatMap { Self.phases.contains($0) ? $0 : nil }
+        if duration_ms == nil && http_status == nil && coordinator_code == nil && request_phase == nil { return nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case duration_ms, http_status, coordinator_code, request_phase
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let duration = try? values.decode(Int.self, forKey: .duration_ms)
+        let status = try? values.decode(Int.self, forKey: .http_status)
+        duration_ms = duration.flatMap { (0...86_400_000).contains($0) ? $0 : nil }
+        http_status = status.flatMap { (100...599).contains($0) ? $0 : nil }
+        let code = try? values.decode(String.self, forKey: .coordinator_code)
+        let phase = try? values.decode(String.self, forKey: .request_phase)
+        coordinator_code = code.flatMap { Self.codes.contains($0) ? $0 : nil }
+        request_phase = phase.flatMap { Self.phases.contains($0) ? $0 : nil }
+    }
+}
+
 private struct MenuDiagnosticEvent: Codable {
     let at: Double
     let category: MenuDiagnosticKind
+    let request: MenuRequestDiagnostic?
 }
 
 private func recordMenuDiagnostic(_ category: MenuDiagnosticKind, now: Date = Date(),
+                                  request: MenuRequestDiagnostic? = nil,
                                   directory: URL = stateURL.deletingLastPathComponent()) {
     // The existing private client directory owns this small rolling history.
     // Refuse links, shared files, and unexpected ownership rather than repairing
@@ -204,7 +251,7 @@ private func recordMenuDiagnostic(_ category: MenuDiagnosticKind, now: Date = Da
     events = Array(events.filter { $0.at.isFinite && $0.at > 0 }.suffix(63))
     let at = now.timeIntervalSince1970
     guard at.isFinite, at > 0 else { return }
-    events.append(MenuDiagnosticEvent(at: at, category: category))
+    events.append(MenuDiagnosticEvent(at: at, category: category, request: request))
     guard let data = try? JSONEncoder().encode(events), data.count <= 16_384,
           lseek(fd, 0, SEEK_SET) == 0, ftruncate(fd, 0) == 0 else { return }
     _ = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
@@ -323,7 +370,8 @@ private func bridge(_ request: [String: Any], configurationURL: URL? = nil,
     }
     guard ok, task.terminationStatus == 0 else {
         throw BridgeFailure(message: safeLabel(reply["error"]) ?? "The pool request did not complete.",
-                            diagnostic: helperDiagnosticKind(reply["error_kind"]))
+                            diagnostic: helperDiagnosticKind(reply["error_kind"]),
+                            requestDiagnostic: MenuRequestDiagnostic(reply["error_diagnostic"]))
     }
     guard let result = reply["result"] as? [String: Any] else {
         throw BridgeFailure(message: "The pool helper returned an incomplete response.", diagnostic: .helperResponseInvalid)
@@ -464,9 +512,76 @@ private func contributionNotice(_ value: [String: Any]) -> String {
     return messages[value["state"] as? String ?? ""] ?? "\(operation) status updated"
 }
 
+private final class MenuRefreshSchedule {
+    private let timer: Timer
+    private let notifications: NotificationCenter
+    private var wakeObserver: NSObjectProtocol?
+
+    init(interval: TimeInterval = 15,
+         notifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         refresh: @escaping (Bool) -> Void) {
+        self.notifications = notifications
+        timer = Timer(timeInterval: interval, repeats: true) { _ in refresh(false) }
+        // A default-mode timer pauses while the account menu is open. Keep
+        // checking in AppKit's tracking modes as well as its normal run loop.
+        RunLoop.main.add(timer, forMode: .common)
+        wakeObserver = notifications.addObserver(forName: NSWorkspace.didWakeNotification,
+            object: nil, queue: .main) { _ in refresh(true) }
+    }
+
+    deinit {
+        timer.invalidate()
+        if let observer = wakeObserver { notifications.removeObserver(observer) }
+    }
+}
+
+private func reconcileMenu(_ menu: NSMenu, with desired: NSMenu) {
+    // Updating a visible menu must not detach the account submenu the person
+    // is reading. Match semantic rows, update their contents, and only insert
+    // or remove rows whose presence actually changed.
+    func key(_ row: NSMenuItem) -> String {
+        row.identifier?.rawValue ?? (row.isSeparatorItem ? "separator" : "label:\(row.title)")
+    }
+    var existing = Dictionary(grouping: menu.items, by: key)
+    var rows: [NSMenuItem] = []
+    for replacement in desired.items {
+        let identity = key(replacement)
+        if let row = existing[identity]?.first {
+            existing[identity]?.removeFirst()
+            row.title = replacement.title
+            row.toolTip = replacement.toolTip
+            row.state = replacement.state
+            row.isEnabled = replacement.isEnabled
+            row.action = replacement.action
+            row.target = replacement.target
+            row.representedObject = replacement.representedObject
+            if let submenu = row.submenu, let nextSubmenu = replacement.submenu {
+                reconcileMenu(submenu, with: nextSubmenu)
+            } else if row.submenu !== replacement.submenu {
+                let submenu = replacement.submenu
+                replacement.submenu = nil
+                row.submenu = submenu
+            }
+            rows.append(row)
+        } else {
+            desired.removeItem(replacement)
+            rows.append(replacement)
+        }
+    }
+    let retained = Set(rows.map(ObjectIdentifier.init))
+    for row in menu.items where !retained.contains(ObjectIdentifier(row)) { menu.removeItem(row) }
+    for (index, row) in rows.enumerated() {
+        if index < menu.numberOfItems && menu.item(at: index) === row { continue }
+        if row.menu === menu { menu.removeItem(row) }
+        menu.insertItem(row, at: index)
+    }
+    menu.autoenablesItems = desired.autoenablesItems
+}
+
 final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
-    private var timer: Timer?
+    private var refreshSchedule: MenuRefreshSchedule?
+    private var renderTarget: NSMenu?
     private var refreshing = false
     private var bridgeBusy = false
     private var current = PoolStatus()
@@ -490,9 +605,14 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
         refreshLocal()
         refreshPool()
-        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            self?.refreshLocal()
-            self?.refreshPool()
+        refreshSchedule = MenuRefreshSchedule { [weak self] woke in
+            guard let self = self else { return }
+            // Sleeping can make the last catalog obsolete while the normal
+            // throttle still considers its attempt recent. Refresh on wake;
+            // an in-flight write or authorization continues to own its guard.
+            if woke { self.lastCatalogAttempt = .distantPast }
+            self.refreshLocal()
+            self.refreshPool(force: woke)
         }
     }
 
@@ -561,7 +681,9 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.catalog = value
                 self.catalogError = nil
             case .failure(let error):
-                recordMenuDiagnostic((error as? BridgeFailure)?.diagnostic ?? .helperStartFailed)
+                let failure = error as? BridgeFailure
+                recordMenuDiagnostic(failure?.diagnostic ?? .helperStartFailed,
+                                     request: failure?.requestDiagnostic)
                 self.catalogError = self.message(error)
             }
         }
@@ -572,11 +694,12 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshPool(force: true)
     }
 
-    private func line(_ text: String, tooltip: String? = nil, in menu: NSMenu? = nil) {
+    private func line(_ text: String, tooltip: String? = nil, id: String? = nil, in menu: NSMenu? = nil) {
         let row = NSMenuItem(title: text, action: nil, keyEquivalent: "")
         row.isEnabled = false
         row.toolTip = tooltip
-        (menu ?? item.menu)?.addItem(row)
+        row.identifier = NSUserInterfaceItemIdentifier("label:\(id ?? text)")
+        (menu ?? renderTarget ?? item.menu)?.addItem(row)
     }
 
     private func action(_ title: String, _ selector: Selector, enabled: Bool = true,
@@ -585,23 +708,29 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         row.target = self
         row.isEnabled = enabled
         row.representedObject = value
-        (menu ?? item.menu)?.addItem(row)
+        row.identifier = NSUserInterfaceItemIdentifier("action:\(NSStringFromSelector(selector))")
+        (menu ?? renderTarget ?? item.menu)?.addItem(row)
     }
 
     private func render() {
-        guard let menu = item.menu else { return }
-        menu.removeAllItems()
+        guard let currentMenu = item.menu else { return }
+        let menu = NSMenu()
         menu.autoenablesItems = false
+        renderTarget = menu
+        defer {
+            renderTarget = nil
+            reconcileMenu(currentMenu, with: menu)
+        }
         let attention = current.needsAttention || catalogError != nil
         item.button?.image = NSImage(systemSymbolName: attention
             ? "exclamationmark.circle" : "arrow.triangle.2.circlepath", accessibilityDescription: current.heading)
         item.button?.image?.isTemplate = true
         item.button?.toolTip = current.heading
-        line(current.heading)
-        line(current.detail)
-        if let account = current.account { line("This Mac: \(account)") }
-        if let operation = operation { line(operation) }
-        if let notice = notice { line(notice) }
+        line(current.heading, id: "heading")
+        line(current.detail, id: "detail")
+        if let account = current.account { line("This Mac: \(account)", id: "assignment") }
+        if let operation = operation { line(operation, id: "operation") }
+        if let notice = notice { line(notice, id: "notice") }
         menu.addItem(.separator())
         if let error = catalogError {
             line(catalog == nil ? "Pool could not be loaded" : "Showing last known pool — refresh failed")
@@ -626,24 +755,25 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let warning = modelLimited ? "  ·  Model quota limit" : ""
                 let row = NSMenuItem(title: "\(email)  ·  \(quotaSummary(usage, stale: staleUsage))\(warning)",
                                      action: nil, keyEquivalent: "")
+                row.identifier = NSUserInterfaceItemIdentifier("account:\(id)")
                 row.state = isCurrent ? .on : .off
                 row.toolTip = "\(isCurrent ? "Assigned to this Mac. " : "")\(available)"
                 let detail = NSMenu()
                 detail.autoenablesItems = false
                 line(email, in: detail)
                 if let plan = safeLabel(details["subscriptionType"]) { line("Plan: \(plan)", in: detail) }
-                line("5-hour usage: \(quotaDisplay(usage, key: "five_hour", stale: staleUsage))", in: detail)
-                line(quotaResetDisplay(account, key: "five_hour"), in: detail)
+                line("5-hour usage: \(quotaDisplay(usage, key: "five_hour", stale: staleUsage))", id: "five_hour", in: detail)
+                line(quotaResetDisplay(account, key: "five_hour"), id: "reset:five_hour", in: detail)
                 if usage["five_hour"] is NSNull { line("Claude did not report a 5-hour meter", in: detail) }
-                line("Weekly usage: \(quotaDisplay(usage, key: "seven_day", stale: staleUsage))", in: detail)
-                line(quotaResetDisplay(account, key: "seven_day"), in: detail)
+                line("Weekly usage: \(quotaDisplay(usage, key: "seven_day", stale: staleUsage))", id: "seven_day", in: detail)
+                line(quotaResetDisplay(account, key: "seven_day"), id: "reset:seven_day", in: detail)
                 for key in usage.keys.sorted() where key != "five_hour" && key != "seven_day" {
                     let label = key.replacingOccurrences(of: "seven_day_", with: "Weekly ")
                         .replacingOccurrences(of: "weekly_scoped:", with: "Weekly ")
-                    line("\(String(label.prefix(80))): \(quotaDisplay(usage, key: key, stale: staleUsage))", in: detail)
-                    line(quotaResetDisplay(account, key: key), in: detail)
+                    line("\(String(label.prefix(80))): \(quotaDisplay(usage, key: key, stale: staleUsage))", id: key, in: detail)
+                    line(quotaResetDisplay(account, key: key), id: "reset:\(key)", in: detail)
                 }
-                line(available, in: detail)
+                line(available, id: "availability", in: detail)
                 if modelLimited {
                     line("One or more model-specific quotas reached the threshold", in: detail)
                     line("Other models may still have quota", in: detail)
@@ -651,7 +781,7 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 if let fetched = timestamp(account["fetched"]) {
                     let relative = RelativeDateTimeFormatter()
-                    line("Usage checked \(relative.localizedString(for: fetched, relativeTo: Date()))", in: detail)
+                    line("Usage checked \(relative.localizedString(for: fetched, relativeTo: Date()))", id: "usage-checked", in: detail)
                 }
                 detail.addItem(.separator())
                 action(isCurrent ? "Assigned to this Mac" : "Switch This Mac to This Account",
@@ -669,7 +799,7 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let threshold = catalog["threshold"] { line("Automatic switching threshold: \(percentage(threshold))") }
             if let checked = timestamp(catalog["catalog_at"]) {
                 let relative = RelativeDateTimeFormatter()
-                line("Pool checked \(relative.localizedString(for: checked, relativeTo: Date()))")
+                line("Pool checked \(relative.localizedString(for: checked, relativeTo: Date()))", id: "pool-checked")
             }
         } else if catalogError == nil { line("Loading shared accounts…") }
         menu.addItem(.separator())
@@ -702,7 +832,7 @@ final class StatusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         if let synced = current.syncedAt {
             let relative = RelativeDateTimeFormatter()
-            line("This Mac synced \(relative.localizedString(for: synced, relativeTo: Date()))")
+            line("This Mac synced \(relative.localizedString(for: synced, relativeTo: Date()))", id: "mac-synced")
         }
         action("Refresh Pool and Status", #selector(refresh), enabled: !bridgeBusy)
         action("Shared Pool Setup Guide…", #selector(openGuide))

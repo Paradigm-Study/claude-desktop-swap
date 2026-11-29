@@ -262,6 +262,74 @@ if command == "format" {
     // Credential expiry is present, but is never substituted for quota reset.
     precondition(display() == "Reset time not reported")
     print("quota-resets-ok")
+} else if command == "menu-reconcile" {
+    final class ObservedMenu: NSMenu {
+        var detached: [NSMenuItem] = []
+        override func removeItem(_ item: NSMenuItem) {
+            detached.append(item)
+            super.removeItem(item)
+        }
+    }
+    func row(_ id: String, _ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.identifier = NSUserInterfaceItemIdentifier(id)
+        return item
+    }
+    let menu = ObservedMenu()
+    let heading = row("heading", "Active")
+    let account = row("account:a", "Account A · week 10%")
+    let removedAccount = row("account:b", "Account B")
+    let detail = ObservedMenu()
+    let usage = row("usage", "Weekly usage: 10%")
+    let switchAction = row("action:switch", "Switch account")
+    switchAction.action = NSSelectorFromString("switchAccount:")
+    switchAction.representedObject = "a"
+    switchAction.isEnabled = true
+    detail.addItem(usage)
+    detail.addItem(switchAction)
+    account.submenu = detail
+    menu.addItem(heading)
+    menu.addItem(account)
+    menu.addItem(removedAccount)
+
+    let desired = NSMenu()
+    desired.autoenablesItems = false
+    desired.addItem(row("heading", "Refreshing"))
+    desired.addItem(row("operation", "Refreshing pool…"))
+    let nextAccount = row("account:a", "Account A · week 12%")
+    nextAccount.state = .on
+    let nextDetail = NSMenu()
+    nextDetail.autoenablesItems = false
+    nextDetail.addItem(row("usage", "Weekly usage: 12%"))
+    nextDetail.addItem(row("model", "Model usage: 98%"))
+    let nextSwitch = row("action:switch", "Assigned to this Mac")
+    nextSwitch.action = NSSelectorFromString("switchAccount:")
+    nextSwitch.isEnabled = false
+    nextSwitch.representedObject = "a"
+    nextDetail.addItem(nextSwitch)
+    nextAccount.submenu = nextDetail
+    desired.addItem(nextAccount)
+    reconcileMenu(menu, with: desired)
+    precondition(menu.numberOfItems == 3 && menu.item(at: 2) === account)
+    precondition(account.menu === menu && account.submenu === detail)
+    precondition(account.title == "Account A · week 12%" && account.state == .on)
+    precondition(heading.title == "Refreshing")
+    precondition(detail.item(at: 0) === usage && usage.title == "Weekly usage: 12%")
+    precondition(detail.item(at: 2) === switchAction && !switchAction.isEnabled)
+    precondition(switchAction.title == "Assigned to this Mac" && switchAction.representedObject as? String == "a")
+    precondition(menu.detached.count == 1 && menu.detached[0] === removedAccount)
+    precondition(detail.detached.isEmpty && removedAccount.menu == nil)
+    precondition(!menu.autoenablesItems && !detail.autoenablesItems)
+    // A later structural change must preserve the surviving account object.
+    let smaller = NSMenu()
+    smaller.addItem(row("heading", "Active"))
+    let survivor = row("account:a", "Account A · week 13%")
+    survivor.submenu = NSMenu()
+    smaller.addItem(survivor)
+    reconcileMenu(menu, with: smaller)
+    precondition(menu.item(at: 1) === account && account.submenu === detail)
+    precondition(!menu.detached.contains(where: { $0 === account }))
+    print("menu-reconcile-ok")
 } else if command == "diagnostics" {
     let directory = URL(fileURLWithPath: CommandLine.arguments[2])
     for n in 1...70 {
@@ -269,6 +337,31 @@ if command == "format" {
                              now: Date(timeIntervalSince1970: Double(n)), directory: directory)
     }
     print("diagnostics-ok")
+} else if command == "refresh-schedule" {
+    // Exercise the actual AppKit tracking run loop without opening any UI.
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let notifications = NotificationCenter()
+    var regular = 0
+    var wakes = 0
+    var defaultOnly = 0
+    let control = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in defaultOnly += 1 }
+    var schedule: MenuRefreshSchedule? = MenuRefreshSchedule(interval: 0.01, notifications: notifications) { woke in
+        if woke { wakes += 1 } else { regular += 1 }
+    }
+    let deadline = Date().addingTimeInterval(0.2)
+    while Date() < deadline { RunLoop.main.run(mode: .eventTracking, before: deadline) }
+    precondition(regular >= 2 && defaultOnly == 0)
+    notifications.post(name: NSWorkspace.didWakeNotification, object: nil)
+    precondition(wakes == 1)
+    schedule = nil
+    let stoppedAt = regular
+    notifications.post(name: NSWorkspace.didWakeNotification, object: nil)
+    let stoppedDeadline = Date().addingTimeInterval(0.03)
+    while Date() < stoppedDeadline { RunLoop.main.run(mode: .default, before: stoppedDeadline) }
+    precondition(regular == stoppedAt && wakes == 1)
+    precondition(defaultOnly > 0)
+    control.invalidate()
+    print("refresh-schedule-ok")
 } else if command == "recovery" {
     let target = "quarantined-account"
     for state in ["pending", "submitted", "exchanging", "uncertain", "cancelled", "failed", "expired", "recovered"] {
@@ -378,6 +471,7 @@ if command == "format" {
     } catch let failure as BridgeFailure {
         if command == "diagnostic-request" {
             recordMenuDiagnostic(failure.diagnostic,
+                request: failure.requestDiagnostic,
                 directory: URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent())
             print("diagnostic-recorded")
         } else { print("ERROR: " + failure.message) }
@@ -415,6 +509,16 @@ if command == "format" {
     def test_quota_reset_times_show_local_dates_without_inventing_replenishment(self):
         result = subprocess.run([str(self.binary), "quota-resets"], capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout.strip(), "quota-resets-ok")
+
+    def test_refresh_continues_while_menu_tracks_and_wake_requests_immediate_check(self):
+        result = subprocess.run([str(self.binary), "refresh-schedule"],
+                                capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.strip(), "refresh-schedule-ok")
+
+    def test_refresh_preserves_open_account_and_action_identity_while_updating_state(self):
+        result = subprocess.run([str(self.binary), "menu-reconcile"],
+                                capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.strip(), "menu-reconcile-ok")
 
     def test_catalog_diagnostics_are_private_bounded_and_record_recovery(self):
         result = subprocess.run([str(self.binary), "diagnostics", str(self.work)],
@@ -454,6 +558,40 @@ if command == "format" {
                 self.assertEqual(entries[-1]["category"], expected)
                 self.assertEqual(set(entries[-1]), {"at", "category"})
                 self.assertNotIn("private", path.read_text())
+
+    def test_catalog_failure_keeps_only_bounded_request_diagnostics(self):
+        expected = {"duration_ms": 75003, "http_status": 503,
+                    "coordinator_code": "share-directory-unavailable", "request_phase": "response-headers"}
+        supplied = {**expected, "token": "private-token", "url": "https://private.invalid"}
+        result = self.run_helper("print(json.dumps({'ok':False,'error_kind':'timeout',"
+            "'error':'private error text','error_diagnostic':" + repr(supplied) + "}))\nsys.exit(1)\n",
+            command="diagnostic-request")
+        self.assertEqual(result, "diagnostic-recorded")
+        path = self.work / "menu-diagnostics.json"
+        entries = json.loads(path.read_text())
+        self.assertEqual(entries[-1]["request"], expected)
+        self.assertNotIn("private", path.read_text())
+        for invalid in (True, -1, 86_400_001, 1.5, "private-token", None):
+            with self.subTest(invalid=invalid):
+                supplied = {"duration_ms": invalid, "http_status": invalid,
+                            "coordinator_code": "private-code", "request_phase": "private-phase"}
+                self.run_helper("print(json.dumps({'ok':False,'error_kind':'timeout',"
+                    "'error_diagnostic':" + repr(supplied) + "}))\nsys.exit(1)\n",
+                    command="diagnostic-request")
+                entries = json.loads(path.read_text())
+                self.assertEqual(set(entries[-1]), {"at", "category"})
+                self.assertNotIn("private", path.read_text())
+
+    def test_existing_diagnostic_metadata_is_sanitized_when_history_is_rewritten(self):
+        path = self.work / "menu-diagnostics.json"
+        path.write_text(json.dumps([{"at": 1, "category": "timeout", "request": {
+            "duration_ms": -1, "http_status": True, "coordinator_code": "private-code",
+            "request_phase": "private-phase", "token": "private-token"}}]))
+        path.chmod(0o600)
+        self.run_helper("print(json.dumps({'ok':False,'error_kind':'dns'}))\nsys.exit(1)\n",
+                        command="diagnostic-request")
+        self.assertEqual(json.loads(path.read_text())[0], {"at": 1, "category": "timeout", "request": {}})
+        self.assertNotIn("private", path.read_text())
 
     def test_helper_receives_code_only_on_stdin_and_reply_is_decoded(self):
         result = self.run_helper("request = json.load(sys.stdin)\n"

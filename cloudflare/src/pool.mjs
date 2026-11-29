@@ -225,6 +225,7 @@ export class PoolObject extends DurableObject {
     this.sql = ctx.storage.sql;
     this.provider = new Provider();
     this.lane = Promise.resolve();
+    this.maintenance = { started_at: null, finished_at: null, last_error: null };
     this.ready = ctx.blockConcurrencyWhile(async () => {
       let master;
       try { master = unbase64(env.POOL_MASTER_KEY); } catch { throw new Error('invalid-pool-configuration'); }
@@ -276,6 +277,9 @@ export class PoolObject extends DurableObject {
         this.expireContributions();
       });
       await this.ctx.storage.sync();
+      // Waking for an existing alarm runs the constructor first. Never replace
+      // that alarm; a newly deployed coordinator schedules its existing pool.
+      if (await this.ctx.storage.getAlarm() === null) await this.scheduleMaintenance();
     });
   }
 
@@ -298,34 +302,101 @@ export class PoolObject extends DurableObject {
     return JSON.parse(decoder.decode(plain));
   }
 
-  fetch(request) {
-    // DOs serialize synchronous input, but allow interleaving at awaits. Keep
-    // the entire account decision/grant/commit in a lane across network waits.
-    const result = this.lane.then(async () => {
-      await this.ready;
-      try {
-        return await this.dispatch(request);
-      } catch (error) {
-        // No upstream message, request body or credential ever reaches a log.
-        return reply(error instanceof PoolError ? error.status : 500,
-          { error: error instanceof PoolError ? error.code : 'internal-error' });
-      }
-    });
+  mutate(callback) {
+    // Only credential/assignment mutations share this lane. Cached catalog and
+    // health reads must never wait behind a provider request for another account.
+    const result = this.lane.then(async () => { await this.ready; return callback(); });
     this.lane = result.then(() => {}, () => {});
     return result;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    const cachedRead = (request.method === 'GET' && path === '/health')
+      || (request.method === 'POST' && ['/v1/accounts/list', '/admin/accounts/list',
+        '/admin/devices/list', '/admin/maintenance/status'].includes(path));
+    try {
+      if (cachedRead) { await this.ready; return await this.dispatch(request); }
+      return await this.mutate(() => this.dispatch(request));
+    } catch (error) {
+      return reply(error instanceof PoolError ? error.status : 500,
+        { error: error instanceof PoolError ? error.code : 'internal-error' });
+    }
+  }
+
+  async dueAccounts() {
+    const due = [];
+    for (const row of this.query("SELECT * FROM accounts WHERE state='ready'")) {
+      const credentials = await this.decrypt(row.secret);
+      due.push({ row, credentials, at: Math.min(row.next_poll, credentials.expires_at - REFRESH_MARGIN) });
+    }
+    return due.sort((a, b) => a.at - b.at || a.row.id.localeCompare(b.row.id));
+  }
+
+  async scheduleMaintenance({ replace = false } = {}) {
+    const due = await this.dueAccounts();
+    const current = await this.ctx.storage.getAlarm();
+    if (!due.length) {
+      if (current !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const next = Math.max(this.now() * 1000 + 1000, Math.ceil(due[0].at * 1000));
+    // An already scheduled earlier wakeup is harmless. Never postpone work
+    // because a client opens its menu or asks for an assignment.
+    if (replace || current === null || next < current) await this.ctx.storage.setAlarm(next);
+  }
+
+  alarm() {
+    return this.mutate(async () => {
+      // A durable watchdog survives unexpected non-provider failures. Ordinary
+      // provider failures already persist their own per-account backoff below.
+      await this.ctx.storage.setAlarm(this.now() * 1000 + 60_000);
+      this.maintenance.started_at = this.now();
+      try {
+        const due = await this.dueAccounts();
+        if (due.length && due[0].at <= this.now()) await this.pollAccount(due[0].row);
+        // Replace the watchdog only after computing the next deadline.
+        await this.scheduleMaintenance({ replace: true });
+        await this.ctx.storage.sync();
+        this.maintenance.last_error = null;
+      } catch (error) {
+        this.maintenance.last_error = 'maintenance-failed';
+        // Keep the watchdog. In particular, do not replay an account whose
+        // refresh already entered the durable refreshing state.
+        throw error;
+      } finally {
+        this.maintenance.finished_at = this.now();
+      }
+    });
+  }
+
+  async maintenanceStatus() {
+    const alarm = await this.ctx.storage.getAlarm();
+    const rows = this.query("SELECT state,fetched,next_poll FROM accounts");
+    const ready = rows.filter(row => row.state === 'ready');
+    const now = this.now();
+    return {
+      now, alarm_at: alarm === null ? null : alarm / 1000,
+      ready_count: ready.length,
+      stale_count: ready.filter(row => row.fetched === null || now - row.fetched > FRESH_SECONDS || now < row.fetched).length,
+      quarantined_count: rows.filter(row => row.state === 'quarantined').length,
+      refreshing_count: rows.filter(row => row.state === 'refreshing').length,
+      started_at: this.maintenance.started_at, finished_at: this.maintenance.finished_at,
+      last_error: this.maintenance.last_error,
+    };
   }
 
   async dispatch(request) {
     const url = new URL(request.url);
     if (url.search) throw new PoolError('not-found', 404);
     if (request.method === 'GET' && url.pathname === '/health') {
-      return reply(200, { ok: true, mode: 'native-subscription', version: '0.1.0a12' });
+      return reply(200, { ok: true, mode: 'native-subscription', version: '0.1.0a18' });
     }
     if (request.method !== 'POST') throw new PoolError('not-found', 404);
     const routes = new Set([
       '/v1/enroll', '/v1/enroll/share', '/v1/link/share', '/v1/assignment', '/v1/accounts/list', '/v1/contributions/start', '/v1/contributions/complete',
       '/v1/contributions/status', '/v1/contributions/cancel', '/admin/invites',
-      '/admin/accounts/list', '/admin/accounts/import', '/admin/accounts/usage-diagnostic', '/admin/devices/list', '/admin/devices/revoke',
+      '/admin/accounts/list', '/admin/accounts/import', '/admin/accounts/usage-diagnostic', '/admin/devices/list', '/admin/devices/revoke', '/admin/maintenance/status',
     ]);
     const path = url.pathname;
     if (!routes.has(path)) throw new PoolError('not-found', 404);
@@ -341,74 +412,87 @@ export class PoolObject extends DurableObject {
     const body = await readBody(request, path === '/admin/accounts/import' ? 65536 : 8192);
     if (device) await this.checkShareMembership(device);
     let result;
-    switch (path) {
-      case '/v1/enroll':
-        this.requireKeys(body, ['invitation', 'device_name']);
-        result = await this.enroll(body.invitation, body.device_name);
-        break;
-      case '/v1/enroll/share':
-      case '/v1/link/share':
-        this.requireKeys(body, ['grant', 'verifier', 'device_name']);
-        result = await this.enrollShare(body, device);
-        break;
-      case '/v1/assignment':
-        this.requireKeys(body, [], ['account_id', 'allow_model_limited']);
-        if (Object.hasOwn(body, 'account_id') && (typeof body.account_id !== 'string'
-            || !/^[a-zA-Z0-9_-]{1,64}(?![\s\S])/.test(body.account_id))) throw new PoolError('invalid-account-id');
-        if (Object.hasOwn(body, 'allow_model_limited')
-            && (body.allow_model_limited !== true || !Object.hasOwn(body, 'account_id'))) throw new PoolError('invalid-body');
-        result = await this.assignment(device, body.account_id, body.allow_model_limited === true);
-        break;
-      case '/v1/accounts/list':
-        this.requireKeys(body, [], ['usage_schema']);
-        if (Object.hasOwn(body, 'usage_schema') && ![2, 3, 4].includes(body.usage_schema)) throw new PoolError('invalid-body');
-        result = await this.memberAccounts(device, body.usage_schema ?? 1);
-        break;
-      case '/v1/contributions/start':
-        this.requireKeys(body, [], ['account_id']);
-        if (Object.hasOwn(body, 'account_id') && (typeof body.account_id !== 'string'
-            || !/^[a-zA-Z0-9_-]{1,64}(?![\s\S])/.test(body.account_id))) throw new PoolError('invalid-account-id');
-        result = await this.contributionStart(device, body.account_id);
-        break;
-      case '/v1/contributions/complete':
-        this.requireKeys(body, ['contribution_id', 'code']);
-        result = await this.contributionComplete(device, body.contribution_id, body.code);
-        break;
-      case '/v1/contributions/status':
-      case '/v1/contributions/cancel':
-        this.requireKeys(body, ['contribution_id']);
-        result = path.endsWith('/cancel') ? this.contributionCancel(device, body.contribution_id)
-          : this.contributionStatus(device, body.contribution_id);
-        break;
-      case '/admin/invites':
-        this.requireKeys(body, ['ttl']);
-        result = await this.invite(body.ttl);
-        break;
-      case '/admin/accounts/list':
-        this.requireKeys(body, []);
-        result = { accounts: await this.listAccounts() };
-        break;
-      case '/admin/accounts/usage-diagnostic':
-        this.requireKeys(body, ['account_id']);
-        result = await this.usageDiagnostic(body.account_id);
-        break;
-      case '/admin/devices/list':
-        this.requireKeys(body, []);
-        result = { devices: this.query('SELECT id,name,revoked,account_id,last_seen,share_account_id,share_team_id FROM devices ORDER BY last_seen DESC') };
-        break;
-      case '/admin/devices/revoke':
-        this.requireKeys(body, ['device_id']);
-        this.revoke(body.device_id);
-        result = { ok: true };
-        break;
-      case '/admin/accounts/import':
-        this.requireKeys(body, ['account_id', 'credentials', 'exclusive_owner'], ['replace_quarantined']);
-        if (body.replace_quarantined !== undefined && typeof body.replace_quarantined !== 'boolean') throw new PoolError('invalid-body');
-        await this.addAccount(body.account_id, body.credentials, body.exclusive_owner, body.replace_quarantined || false);
-        result = { ok: true };
-        break;
+    try {
+      switch (path) {
+        case '/v1/enroll':
+          this.requireKeys(body, ['invitation', 'device_name']);
+          result = await this.enroll(body.invitation, body.device_name);
+          break;
+        case '/v1/enroll/share':
+        case '/v1/link/share':
+          this.requireKeys(body, ['grant', 'verifier', 'device_name']);
+          result = await this.enrollShare(body, device);
+          break;
+        case '/v1/assignment':
+          this.requireKeys(body, [], ['account_id', 'allow_model_limited']);
+          if (Object.hasOwn(body, 'account_id') && (typeof body.account_id !== 'string'
+              || !/^[a-zA-Z0-9_-]{1,64}(?![\s\S])/.test(body.account_id))) throw new PoolError('invalid-account-id');
+          if (Object.hasOwn(body, 'allow_model_limited')
+              && (body.allow_model_limited !== true || !Object.hasOwn(body, 'account_id'))) throw new PoolError('invalid-body');
+          result = await this.assignment(device, body.account_id, body.allow_model_limited === true);
+          break;
+        case '/v1/accounts/list':
+          this.requireKeys(body, [], ['usage_schema']);
+          if (Object.hasOwn(body, 'usage_schema') && ![2, 3, 4].includes(body.usage_schema)) throw new PoolError('invalid-body');
+          result = await this.memberAccounts(device, body.usage_schema ?? 1);
+          break;
+        case '/v1/contributions/start':
+          this.requireKeys(body, [], ['account_id']);
+          if (Object.hasOwn(body, 'account_id') && (typeof body.account_id !== 'string'
+              || !/^[a-zA-Z0-9_-]{1,64}(?![\s\S])/.test(body.account_id))) throw new PoolError('invalid-account-id');
+          result = await this.contributionStart(device, body.account_id);
+          break;
+        case '/v1/contributions/complete':
+          this.requireKeys(body, ['contribution_id', 'code']);
+          result = await this.contributionComplete(device, body.contribution_id, body.code);
+          break;
+        case '/v1/contributions/status':
+        case '/v1/contributions/cancel':
+          this.requireKeys(body, ['contribution_id']);
+          result = path.endsWith('/cancel') ? this.contributionCancel(device, body.contribution_id)
+            : this.contributionStatus(device, body.contribution_id);
+          break;
+        case '/admin/invites':
+          this.requireKeys(body, ['ttl']);
+          result = await this.invite(body.ttl);
+          break;
+        case '/admin/maintenance/status':
+          this.requireKeys(body, []);
+          result = await this.maintenanceStatus();
+          break;
+        case '/admin/accounts/list':
+          this.requireKeys(body, []);
+          result = { accounts: await this.listAccounts() };
+          break;
+        case '/admin/accounts/usage-diagnostic':
+          this.requireKeys(body, ['account_id']);
+          result = await this.usageDiagnostic(body.account_id);
+          break;
+        case '/admin/devices/list':
+          this.requireKeys(body, []);
+          result = { devices: this.query('SELECT id,name,revoked,account_id,last_seen,share_account_id,share_team_id FROM devices ORDER BY last_seen DESC') };
+          break;
+        case '/admin/devices/revoke':
+          this.requireKeys(body, ['device_id']);
+          this.revoke(body.device_id);
+          result = { ok: true };
+          break;
+        case '/admin/accounts/import':
+          this.requireKeys(body, ['account_id', 'credentials', 'exclusive_owner'], ['replace_quarantined']);
+          if (body.replace_quarantined !== undefined && typeof body.replace_quarantined !== 'boolean') throw new PoolError('invalid-body');
+          await this.addAccount(body.account_id, body.credentials, body.exclusive_owner, body.replace_quarantined || false);
+          result = { ok: true };
+          break;
+      }
+    } finally {
+      if (!['/v1/accounts/list', '/admin/accounts/list', '/admin/devices/list', '/admin/maintenance/status'].includes(path)) {
+        // Scheduling is outside grant ambiguity handling and before final
+        // authorization. A committed successor is never replayed on failure.
+        await this.scheduleMaintenance();
+      }
     }
     await this.ctx.storage.sync();
+    if (device) this.currentDevice(device, { allowLink: path === '/v1/link/share' });
     return reply(200, result);
   }
 
@@ -426,6 +510,15 @@ export class PoolObject extends DurableObject {
     const device = this.one('SELECT * FROM devices WHERE token_hash=? AND revoked=0', await digest(token));
     if (!device) throw new PoolError('unauthorized', 401);
     return device;
+  }
+
+  currentDevice(device, { allowLink = false } = {}) {
+    const current = this.one('SELECT * FROM devices WHERE id=? AND token_hash=? AND revoked=0', device.id, device.token_hash);
+    if (!current) throw new PoolError('unauthorized', 401);
+    if (!allowLink && (current.share_account_id !== device.share_account_id || current.share_team_id !== device.share_team_id)) {
+      throw new PoolError('device-context-changed', 409);
+    }
+    return current;
   }
 
   shareConfiguration() {
@@ -465,6 +558,9 @@ export class PoolObject extends DurableObject {
   }
 
   async checkShareMembership(device) {
+    // Enrollment checks also use a not-yet-persisted linked identity. Existing
+    // bearer-backed devices must remain authorized across every network wait.
+    if (device.token_hash) this.currentDevice(device);
     if (device.share_account_id === null && device.share_team_id === null
         && !this.one('SELECT device_id FROM consumed_share_grants WHERE device_id=?', device.id)) return;
     const { server, team } = this.shareConfiguration();
@@ -476,7 +572,10 @@ export class PoolObject extends DurableObject {
       throw new PoolError('share-not-configured', 503);
     }
     const result = await this.shareRpc('nativePoolMembership', [device.share_account_id, device.share_team_id, server]);
-    if (result.ok) return;
+    if (result.ok) {
+      if (device.token_hash) this.currentDevice(device);
+      return;
+    }
     // A structured bridge error is an outage, not proof of membership removal.
     if (Object.hasOwn(result, 'error') || Object.hasOwn(result, 'status')) throw new PoolError('share-directory-unavailable', 503);
     if (this.one('SELECT id FROM devices WHERE id=?', device.id)) this.revoke(device.id);
@@ -654,11 +753,14 @@ export class PoolObject extends DurableObject {
   }
 
   async memberAccounts(device, usageSchema = 1) {
-    await this.poll();
     const snapshots = await this.accountSnapshots();
     // Membership may change while provider quota or encrypted storage is read.
     // Check again before releasing any pool labels, without changing assignment.
     await this.checkShareMembership(device);
+    // Reads bypass the writer lane. A revoke/link may occur during decryption
+    // or the membership RPC, so revalidate local authorization synchronously
+    // after the last await before disclosing any account metadata.
+    const current = this.currentDevice(device);
     const now = this.now();
     return {
       accounts: snapshots.map(({ row, credentials }) => {
@@ -679,7 +781,7 @@ export class PoolObject extends DurableObject {
           ...(usageSchema === 4 ? { reset_at: resetTimes(usage, row.usage_reset_at) } : {}),
         };
       }),
-      account_id: device.account_id, threshold: this.threshold,
+      account_id: current.account_id, threshold: this.threshold,
     };
   }
 
@@ -868,72 +970,70 @@ export class PoolObject extends DurableObject {
     });
   }
 
-  async poll() {
-    const rows = this.query("SELECT * FROM accounts WHERE state='ready' ORDER BY id");
-    for (let row of rows) {
-      const now = this.now();
-      let credentials = await this.decrypt(row.secret);
-      if (credentials.expires_at <= now + REFRESH_MARGIN) {
+  async pollAccount(row) {
+    if (row.state !== 'ready') return;
+    const now = this.now();
+    let credentials = await this.decrypt(row.secret);
+    if (credentials.expires_at <= now + REFRESH_MARGIN) {
+      this.transaction(() => {
+        this.query("UPDATE accounts SET state='refreshing',refresh_diagnostic=NULL WHERE id=?", row.id);
+        this.audit('refresh-started', row.id);
+      });
+      let stage = 'ownership-persistence';
+      try {
+        await this.ctx.storage.sync();
+        stage = 'provider';
+        const material = await this.provider.refresh(credentials);
+        stage = 'successor-validation';
+        const successor = validateCredentials(material);
+        if (['accountUuid', 'organizationUuid'].some(key => successor.account[key] !== credentials.account[key])) {
+          throw new PoolError('refresh-identity-mismatch');
+        }
+        stage = 'encryption';
+        const encrypted = await this.encrypt(successor);
+        stage = 'persistence';
         this.transaction(() => {
-          this.query("UPDATE accounts SET state='refreshing',refresh_diagnostic=NULL WHERE id=?", row.id);
-          this.audit('refresh-started', row.id);
+          this.query("UPDATE accounts SET secret=?,generation=generation+1,state='ready',verified=0,next_poll=0,refresh_diagnostic=NULL WHERE id=?", encrypted, row.id);
+          this.audit('refresh-completed', row.id);
         });
         await this.ctx.storage.sync();
-        let stage = 'provider';
-        try {
-          const material = await this.provider.refresh(credentials);
-          stage = 'successor-validation';
-          const successor = validateCredentials(material);
-          if (['accountUuid', 'organizationUuid'].some(key => successor.account[key] !== credentials.account[key])) {
-            throw new PoolError('refresh-identity-mismatch');
-          }
-          stage = 'encryption';
-          const encrypted = await this.encrypt(successor);
-          stage = 'persistence';
-          this.transaction(() => {
-            this.query("UPDATE accounts SET secret=?,generation=generation+1,state='ready',verified=0,next_poll=0,refresh_diagnostic=NULL WHERE id=?", encrypted, row.id);
-            this.audit('refresh-completed', row.id);
-          });
-          await this.ctx.storage.sync();
-          credentials = successor;
-          row = this.one('SELECT * FROM accounts WHERE id=?', row.id);
-        } catch (error) {
-          this.quarantine(row.id, 'refresh-uncertain-reimport-fresh-lineage', refreshDiagnostic(stage, error, this.now()));
-          continue;
-        }
-      }
-      if (now < row.next_poll) continue;
-      try {
-        if (!row.verified) {
-          const identity = await this.provider.identity(credentials.access_token);
-          if (['accountUuid', 'organizationUuid'].some(key => identity[key] !== credentials.account[key])) {
-            this.quarantine(row.id, 'identity-mismatch');
-            continue;
-          }
-          if (identity.emailAddress) credentials.account.emailAddress = identity.emailAddress;
-          const encrypted = await this.encrypt(credentials);
-          this.query('UPDATE accounts SET verified=1,secret=? WHERE id=?', encrypted, row.id);
-        }
-        const { usage, reset_at } = await this.provider.usageSnapshot(credentials.access_token);
-        if (!validUsage(usage)) throw new ProviderError('bad-usage');
-        this.query('UPDATE accounts SET usage=?,usage_reset_at=?,fetched=?,next_poll=?,failures=0,error=NULL WHERE id=?', JSON.stringify(usage), JSON.stringify(resetTimes(usage, reset_at)), this.now(), this.now() + POLL_SECONDS, row.id);
+        credentials = successor;
+        row = this.one('SELECT * FROM accounts WHERE id=?', row.id);
       } catch (error) {
-        let code = error instanceof ProviderError ? error.code : 'provider-error';
-        if (!['http-429', 'http-401', 'http-403', 'bad-usage', 'bad-profile', 'transport-or-response-error'].includes(code)) code = 'provider-error';
-        if (['http-401', 'http-403'].includes(code)) {
-          this.quarantine(row.id, code);
-          continue;
-        }
-        const failures = row.failures + 1;
-        const delay = Math.min(3600, (code === 'http-429' ? 600 : 120) * 2 ** Math.min(failures - 1, 5));
-        const retry = error instanceof ProviderError ? (error.retry_after ?? error.retryAfter ?? 0) : 0;
-        this.query('UPDATE accounts SET next_poll=?,failures=?,error=? WHERE id=?', this.now() + Math.max(delay, Number.isFinite(retry) ? Math.min(86400, Math.max(0, retry)) : 0), failures, code, row.id);
+        this.quarantine(row.id, 'refresh-uncertain-reimport-fresh-lineage', refreshDiagnostic(stage, error, this.now()));
+        return;
       }
+    }
+    if (now < row.next_poll) return;
+    try {
+      if (!row.verified) {
+        const identity = await this.provider.identity(credentials.access_token);
+        if (['accountUuid', 'organizationUuid'].some(key => identity[key] !== credentials.account[key])) {
+          this.quarantine(row.id, 'identity-mismatch');
+          return;
+        }
+        if (identity.emailAddress) credentials.account.emailAddress = identity.emailAddress;
+        const encrypted = await this.encrypt(credentials);
+        this.query('UPDATE accounts SET verified=1,secret=? WHERE id=?', encrypted, row.id);
+      }
+      const { usage, reset_at } = await this.provider.usageSnapshot(credentials.access_token);
+      if (!validUsage(usage)) throw new ProviderError('bad-usage');
+      this.query('UPDATE accounts SET usage=?,usage_reset_at=?,fetched=?,next_poll=?,failures=0,error=NULL WHERE id=?', JSON.stringify(usage), JSON.stringify(resetTimes(usage, reset_at)), this.now(), this.now() + POLL_SECONDS, row.id);
+    } catch (error) {
+      let code = error instanceof ProviderError ? error.code : 'provider-error';
+      if (!['http-429', 'http-401', 'http-403', 'bad-usage', 'bad-profile', 'transport-or-response-error'].includes(code)) code = 'provider-error';
+      if (['http-401', 'http-403'].includes(code)) {
+        this.quarantine(row.id, code);
+        return;
+      }
+      const failures = row.failures + 1;
+      const delay = Math.min(3600, (code === 'http-429' ? 600 : 120) * 2 ** Math.min(failures - 1, 5));
+      const retry = error instanceof ProviderError ? (error.retry_after ?? error.retryAfter ?? 0) : 0;
+      this.query('UPDATE accounts SET next_poll=?,failures=?,error=? WHERE id=?', this.now() + Math.max(delay, Number.isFinite(retry) ? Math.min(86400, Math.max(0, retry)) : 0), failures, code, row.id);
     }
   }
 
   async assignment(device, requestedAccount, allowModelLimited = false) {
-    await this.poll();
     const snapshots = await this.accountSnapshots(true);
     await this.checkShareMembership(device);
     const now = this.now();

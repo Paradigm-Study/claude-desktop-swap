@@ -62,7 +62,7 @@ class ClientError(Exception):
 
 class RequestError(ClientError):
     def __init__(self, status=None, *, category=None, endpoint=None, coordinator_code=None,
-                 duration_ms=None):
+                 duration_ms=None, request_phase=None):
         # Only closed-vocabulary diagnostics may cross into logs or the menu.
         self.status = status if type(status) is int and 100 <= status <= 599 else None
         self.category = category if isinstance(category, str) and category in _REQUEST_CATEGORIES else (
@@ -71,6 +71,8 @@ class RequestError(ClientError):
         self.coordinator_code = (coordinator_code if isinstance(coordinator_code, str)
                                  and coordinator_code in _COORDINATOR_CODES else None)
         self.duration_ms = _duration_ms(duration_ms)
+        self.request_phase = (request_phase if isinstance(request_phase, str)
+                              and request_phase in ("response-headers", "response-body") else None)
         details = ([f"HTTP {self.status}"] if self.status else []) + [self.category]
         if self.coordinator_code:
             details.append(self.coordinator_code)
@@ -174,14 +176,19 @@ class Transport:
             self.server + path, data=json.dumps(body).encode(), headers=headers, method="POST"
         )
         started = time.monotonic()
+        # urllib's open includes DNS, connection, TLS and waiting for headers;
+        # do not pretend these diagnostics distinguish those individual waits.
+        phase = "response-headers"
 
         def failure(category, status=None, coordinator_code=None):
             return RequestError(status, category=category, endpoint=path,
                                 coordinator_code=coordinator_code,
-                                duration_ms=(time.monotonic() - started) * 1000)
+                                duration_ms=(time.monotonic() - started) * 1000,
+                                request_phase=phase)
 
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
+                phase = "response-body"
                 raw = response.read(MAX_RESPONSE + 1)
                 if len(raw) > MAX_RESPONSE:
                     raise failure("response-too-large")
@@ -900,7 +907,8 @@ def _sync_diagnostic(event, *, started, failures, error=None, retry_in=None):
             record["category"] = error.category
             for key, value in (("endpoint", error.endpoint), ("http_status", error.status),
                                ("coordinator_code", error.coordinator_code),
-                               ("request_duration_ms", error.duration_ms)):
+                               ("request_duration_ms", error.duration_ms),
+                               ("request_phase", error.request_phase)):
                 if value is not None:
                     record[key] = value
     print(json.dumps(record, sort_keys=True), flush=True)

@@ -9,6 +9,29 @@ export class FixturePool extends PoolObject {
     super(ctx, env);
     this.fixtureContext = ctx;
     this.fixtureTime = Number(env.FIXTURE_TIME);
+    this.provider.clock = () => this.now();
+    // Persist logical alarms but fire them explicitly in unit tests. This keeps
+    // fake-clock tests deterministic while exercising the real alarm handler.
+    const storage = ctx.storage;
+    const pool = this;
+    this.ctx = { storage: new Proxy(storage, { get(target, key) {
+      if (key === 'getAlarm') return async () => await storage.get('fixture-alarm') ?? null;
+      if (key === 'setAlarm') return value => {
+        if (pool.failAlarmOnce) { pool.failAlarmOnce = false; throw new Error('fixture-scheduling-failure'); }
+        return storage.put('fixture-alarm', value);
+      };
+      if (key === 'sync') return async () => {
+        await pool.waitGate('sync');
+        if (pool.failOwnershipSyncOnce && storage.sql.exec("SELECT id FROM accounts WHERE state='refreshing'").toArray().length) {
+          pool.failOwnershipSyncOnce = false;
+          throw new Error('fixture-ownership-persistence-failure');
+        }
+        return storage.sync();
+      };
+      if (key === 'deleteAlarm') return () => storage.delete('fixture-alarm');
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }) };
   }
 
   now() {
@@ -19,6 +42,33 @@ export class FixturePool extends PoolObject {
     const path = new URL(request.url).pathname;
     if (path.startsWith('/__test/')) {
       const body = await request.json();
+      if (path === '/__test/maintenance') {
+        await this.ready;
+        await this.ctx.storage.deleteAlarm();
+        try { await super.alarm(); return Response.json({ ok: true }); }
+        catch { return Response.json({ error: 'fixture-maintenance-failed' }, { status: 500 }); }
+      }
+      if (path === '/__test/maintenance-state') {
+        await this.ready;
+        return Response.json({ alarm_at: await this.ctx.storage.getAlarm(),
+          due: (await this.dueAccounts()).filter(item => item.at <= this.now()).length });
+      }
+      if (path === '/__test/gate') {
+        this.gates ??= new Map();
+        if (body.action === 'arm') {
+          let release;
+          const promise = new Promise(resolve => { release = resolve; });
+          this.gates.set(body.name, { entered: false, promise, release });
+        } else if (body.action === 'release') {
+          this.gates.get(body.name)?.release();
+          this.gates.delete(body.name);
+        }
+        return Response.json({ entered: this.gates.get(body.name)?.entered ?? false });
+      }
+      if (path === '/__test/fail-alarm') {
+        this.failAlarmOnce = true;
+        return Response.json({ ok: true });
+      }
       if (path === '/__test/sql') {
         const rows = [...this.fixtureContext.storage.sql.exec(body.sql, ...(body.args ?? []))];
         await this.fixtureContext.storage.sync();
@@ -34,7 +84,8 @@ export class FixturePool extends PoolObject {
       }
       if (path === '/__test/fail-refresh') {
         this.failRefresh = body.stage;
-        if (body.stage === 'provider') {
+        if (body.stage === 'ownership-persistence') this.failOwnershipSyncOnce = true;
+        else if (body.stage === 'provider') {
           this.provider.refresh = async () => { throw new ProviderError(body.reason); };
         } else if (body.stage === 'successor-validation') {
           const refresh = this.provider.refresh.bind(this.provider);
@@ -45,6 +96,16 @@ export class FixturePool extends PoolObject {
       return new Response('Unknown fixture route', { status: 404 });
     }
     return super.fetch(request);
+  }
+
+  async waitGate(name) {
+    const gate = this.gates?.get(name);
+    if (gate && !gate.entered) { gate.entered = true; await gate.promise; }
+  }
+
+  async decrypt(value) {
+    await this.waitGate('decrypt');
+    return super.decrypt(value);
   }
 
   finishContribution(row, state, accountId) {
