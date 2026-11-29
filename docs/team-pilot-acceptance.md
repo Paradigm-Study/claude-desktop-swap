@@ -1,6 +1,6 @@
 # Live two-Mac acceptance worksheet
 
-Status: **IN PROGRESS — client/menu 0.1.0a17 installed on Mac A; a14 last verified for the SSH user on Mac B**.
+Status: **IN PROGRESS — a18 validation below; a14 last verified for the SSH user on Mac B**.
 Mac B's a14 upgrade preserved enrollment, native ownership, shared connector
 credentials and existing conversation files. A newly created helper started in
 plain SSH context authenticated and completed a native request through the GUI
@@ -595,3 +595,39 @@ The native fingerprint, selected account, device/Share identities, device token,
 recovery backup and all four connector records matched the baseline. Desktop's
 process and launcher/settings hashes were unchanged. Background sync remained
 active, the credential was unexpired, and manual menu controls remained enabled.
+
+## a18: independent quota polling and menu refresh
+
+The November 29 investigation found a menu request timeout followed by recovery,
+while seven coordinator accounts had fresh observations and the Mac's native
+sync was active. Three previously rejected sign-ins remained quarantined. The
+old menu history recorded only a timeout category, so it cannot identify the
+network phase or prove that every past timeout had one cause. Both IPv4 and IPv6
+health requests completed in 75–162 ms during the investigation.
+
+Two mechanisms were reproduced offline before correction:
+
+- Holding one provider usage request blocked member catalog, administrator and
+  health reads behind the same queue. The old reads were still blocked after
+  252 ms; the new cached reads completed in 2–3 ms while that request remained
+  held. This demonstrates isolation, not a prediction of internet latency.
+- The old AppKit timer fired zero times in menu tracking mode while a common-mode
+  timer fired ten times in the same interval. The new timer continues while
+  menus are open and refreshes on wake. Rendering retains account rows, submenus
+  and switch actions as their labels and availability change.
+
+The coordinator now runs one due account per durable alarm and makes assignment
+choices from committed observations. A real production-class Miniflare alarm
+fetched and persisted usage in approximately 1.1 seconds without any member
+requests. Regression tests cover backoff, restart scheduling, interrupted grants,
+concurrent renewal, failures after successor persistence, and authorization
+changes during cached reads and final response delivery. Client tests cover
+menu tracking/wake behavior, retained menu identity, and redacted request timing.
+The provider freshness threshold, quota selection rules and native credential
+ownership remain unchanged.
+
+Local validation: 564 Python tests (one optional dependency skip); 138 Cloudflare
+tests in the full run, followed by three passing targeted tests including the
+additional ownership-persistence regression (139 total Cloudflare tests).
+Wrangler dry-run, shell syntax and diff checks passed. Live deployment and Mac
+installation evidence will be recorded below after verification.

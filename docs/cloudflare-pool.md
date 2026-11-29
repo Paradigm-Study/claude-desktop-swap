@@ -45,8 +45,11 @@ npm run check
 
 Choose a unique Worker name in `wrangler.toml`. Set `CLOUDFLARE_ACCOUNT_ID` to the
 intended account when deploying. `POOL_SWITCH_THRESHOLD` currently uses 98 percent;
-change it before deployment if the pool should switch earlier. Polling runs on
-assignment requests, normally no more often than once per 120 seconds per account.
+change it before deployment if the pool should switch earlier. From a18,
+provider polling runs on a durable alarm, normally no more often than once per
+120 seconds per account. Each alarm processes one due account and schedules the
+next, respecting provider backoff and the credential renewal margin. Polling
+continues when no Mac is requesting the pool.
 If every account is stale or exhausted, an already assigned Mac keeps its valid
 token with a degraded status; a new assignment fails instead of inventing capacity.
 
@@ -83,12 +86,16 @@ From the repository root:
 ```sh
 python3 scripts/cloudflare_pool_admin.py accounts
 python3 scripts/cloudflare_pool_admin.py devices
+python3 scripts/cloudflare_pool_admin.py maintenance
 python3 scripts/cloudflare_pool_admin.py invite --out "$HOME/teammate-1.invite"
 ```
 
 Each invitation is single-use and lasts 24 hours by default. Give each teammate
 only their own file through a private channel. The admin CLI never prints the
 invitation itself. `GET /health` returns service status without account/device data.
+The a18 `maintenance` command reports the scheduled alarm, last maintenance
+start/finish, and ready/stale/quarantined counts without credentials. These
+cached diagnostics remain available while a provider request is running.
 
 ## Teammate setup
 
@@ -236,11 +243,16 @@ provider response error, successor validation failure, encryption failure, or
 persistence failure can leave a renewal uncertain; these diagnostics help
 distinguish them without retrying a potentially consumed refresh credential.
 
-The Worker is deliberately a small shared pool. Provider polling and refreshes
-are serialized; large pools or slow provider responses can exceed the client's
-75-second timeout. Keep the initial rollout to two Macs and a small account pool
-until live acceptance passes. No claims are made that changing accounts will
-automatically retry a failed turn or an already running subagent.
+The Worker is deliberately a small shared pool. Provider grants and assignment
+changes remain serialized, but a catalog read does not wait behind provider
+network requests. Assignments use committed quota and credential state instead
+of polling the entire pool inline. They still require fresh usage for a new
+selection and preserve the valid current credential when usage is unavailable.
+Initial account addition or recovery may briefly await the first scheduled
+usage check. Provider outages and rejected sign-ins still appear honestly as
+unavailable or stale; a18 does not relax the freshness limit or replay uncertain
+refresh tokens. No claims are made that changing accounts will automatically
+retry a failed turn or an already running subagent.
 
 For normal code deployments, retain the existing Worker secrets and Durable Object
 identity. Do not restore an old database snapshot containing consumed refresh

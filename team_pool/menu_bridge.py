@@ -71,7 +71,15 @@ def main(*, input_stream=None, output_stream=None, factory=lambda: Client(lock_t
         result = dispatch(request, factory())
         reply = {"ok": True, "result": result}
     except RequestError as error:
-        reply = {"ok": False, "error": str(error), "error_kind": error.category}
+        # Preserve only the sanitized timing/category metadata. The menu used
+        # to discard it, leaving a network timeout indistinguishable from a
+        # long response-body wait in the diagnostic history.
+        diagnostic = {key: value for key, value in (
+            ("duration_ms", error.duration_ms), ("http_status", error.status),
+            ("coordinator_code", error.coordinator_code), ("request_phase", error.request_phase),
+        ) if value is not None}
+        reply = {"ok": False, "error": str(error), "error_kind": error.category,
+                 "error_diagnostic": diagnostic}
     except ClientError as error:
         reply = {"ok": False, "error": str(error), "error_kind": "client-error"}
     except NativeStoreError:
