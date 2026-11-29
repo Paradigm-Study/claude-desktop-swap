@@ -1,6 +1,6 @@
 # Live two-Mac acceptance worksheet
 
-Status: **IN PROGRESS — a18 validation below; a14 last verified for the SSH user on Mac B**.
+Status: **IN PROGRESS — client/menu 0.1.0a18 installed on Mac A; a14 last verified for the SSH user on Mac B**.
 Mac B's a14 upgrade preserved enrollment, native ownership, shared connector
 credentials and existing conversation files. A newly created helper started in
 plain SSH context authenticated and completed a native request through the GUI
@@ -626,8 +626,27 @@ menu tracking/wake behavior, retained menu identity, and redacted request timing
 The provider freshness threshold, quota selection rules and native credential
 ownership remain unchanged.
 
-Local validation: 564 Python tests (one optional dependency skip); 138 Cloudflare
-tests in the full run, followed by three passing targeted tests including the
-additional ownership-persistence regression (139 total Cloudflare tests).
-Wrangler dry-run, shell syntax and diff checks passed. Live deployment and Mac
-installation evidence will be recorded below after verification.
+Local validation: 564 Python tests (one optional dependency skip) and 139
+Cloudflare tests passed in complete runs. Wrangler dry-run, shell syntax and diff
+checks passed. The GitHub Linux, macOS and coordinator jobs also passed.
+
+Live verification on November 29:
+
+- Deployed coordinator version `67c7dcee-0ffd-4cad-9be8-93d44ddf4ef2`; preserved
+  the existing secrets, Durable Object identity, Share binding and threshold.
+- Installed the a18 sync runtime and menu bundle 1.2.2 on Mac A in 3.62 seconds.
+  Desktop stayed running. Enrollment, selected account, native credential
+  fingerprint, recovery backup and four connector records were unchanged.
+- A manual assignment request to the existing account completed successfully.
+  Seven catalog reads over 180 seconds took 0.133–0.205 seconds. Every ready
+  account received a newer provider observation during that interval; all seven
+  remained fresh and local synchronization remained active. The three previously
+  quarantined accounts stayed quarantined. The menu recorded a successful load.
+- Native Desktop launcher and SSH bridge were not replaced. The Mac B GUI menu
+  update and physical mouse interaction with the new Mac A menu were not
+  exercised; AppKit tracking and submenu retention were tested headlessly.
+
+This verifies the reproduced blocking mechanism is removed and the deployed
+scheduler advances the real pool. It does not establish the cause of every
+historical timeout or promise fresh data during a real connectivity/provider
+outage. Quarantined sign-ins still require their account owner's authorization.

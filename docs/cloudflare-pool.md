@@ -96,6 +96,9 @@ invitation itself. `GET /health` returns service status without account/device d
 The a18 `maintenance` command reports the scheduled alarm, last maintenance
 start/finish, and ready/stale/quarantined counts without credentials. These
 cached diagnostics remain available while a provider request is running.
+The alarm and account observations are durable. The start/finish/error fields
+describe only the current Durable Object instance and can be null after it
+restarts; use account `fetched` timestamps to verify progress across restarts.
 
 ## Teammate setup
 
